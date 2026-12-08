@@ -872,7 +872,7 @@ void dispatch_matmul(
   const bool direct_bf16_nt_row = direct_dtype != bfloat16 || !b_transposed ||
       omarchy::select_direct_matmul_route(
           omarchy::kDirectMatmulRows, caps.device_name, bfloat16, a_transposed,
-          true, params.matrix_m, params.matrix_n,
+          true, params.matrix_m, params.matrix_n, params.matrix_k,
           {omarchy::ComputeKernel::Count, 0u})
               .kernel != omarchy::ComputeKernel::Count;
   const bool direct_shape = direct_dtype == float16
@@ -906,11 +906,14 @@ void dispatch_matmul(
          omarchy::ComputeKernel::MatmulDirectBF16Tt}};
     kernel = kDirect[direct_dtype == float16 ? 0 : direct_dtype == float32 ? 1 : 2]
                     [(a_transposed ? 2 : 0) + (b_transposed ? 1 : 0)];
+    const bool dense_matrix = out.ndim() == 2 && a_gap == params.matrix_k &&
+        b_gap == params.matrix_n &&
+        params.lhs_offset == 0 && params.rhs_offset == 0 && params.output_offset == 0;
     const omarchy::DirectMatmulRoute route =
         omarchy::select_direct_matmul_route(
             omarchy::kDirectMatmulRows, caps.device_name, direct_dtype,
             a_transposed, b_transposed, params.matrix_m, params.matrix_n,
-            {kernel, 64u});
+            params.matrix_k, {kernel, 64u}, dense_matrix);
     kernel = route.kernel;
     direct_tile_n = route.tile_n;
     const auto& hw = encoder.device().hardware_capabilities();

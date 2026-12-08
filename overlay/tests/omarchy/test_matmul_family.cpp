@@ -673,7 +673,7 @@ TEST_CASE("direct matmul route: first matching row wins, else the shipped route"
   auto pick = [&](std::string_view device, Dtype dtype, bool a_t, bool b_t,
                   uint32_t m, uint32_t n) {
     return omarchy::select_direct_matmul_route(
-        rows, device, dtype, a_t, b_t, m, n, shipped);
+        rows, device, dtype, a_t, b_t, m, n, 4096u, shipped);
   };
   const auto m1 = pick("Apple M1 (G13G B1)", float16, false, true, 512u, 4096u);
   CHECK(m1.kernel == wide.kernel);
@@ -704,11 +704,66 @@ TEST_CASE("direct matmul route: first matching row wins, else the shipped route"
       {"G13G", float16, false, true, 32u, 32u, wide},
   }};
   CHECK(omarchy::select_direct_matmul_route(
-            loose, "Apple M1 (G13G B1)", float16, false, true, 512u, 48u,
+            loose, "Apple M1 (G13G B1)", float16, false, true, 512u, 48u, 4096u,
             shipped).kernel == shipped.kernel);
   CHECK_EQ(omarchy::select_direct_matmul_route(
-               loose, "Apple M1 (G13G B1)", float16, false, true, 512u, 64u,
+               loose, "Apple M1 (G13G B1)", float16, false, true, 512u, 64u, 4096u,
                shipped).tile_n, 128u);
+}
+
+TEST_CASE("wide row-major f16 matmul requires large matrices and complete subgroup tiles") {
+  using omarchy::ComputeKernel;
+  const omarchy::DirectMatmulRoute base{ComputeKernel::MatmulDirectF16Nn, 64u};
+  for (std::string_view chip : {"G13S", "G14C"}) {
+    auto pick = [&](uint32_t m, uint32_t n, uint32_t k) {
+      return omarchy::select_direct_matmul_route(
+          omarchy::kDirectMatmulRows, chip, float16, false, false, m, n, k, base);
+    };
+    CHECK(pick(2048, 2048, 1024).kernel == ComputeKernel::MatmulDirectF16NnWS8);
+    CHECK_EQ(pick(2048, 2048, 1024).tile_n, 128u);
+    CHECK(omarchy::select_direct_matmul_route(
+              omarchy::kDirectMatmulRows, chip, float16, false, false,
+              4096u, 4096u, 4096u, base, false).kernel == base.kernel);
+    CHECK(pick(2047, 2048, 1024).kernel == base.kernel);
+    CHECK(pick(2048, 2047, 1024).kernel == base.kernel);
+    CHECK(pick(2048, 2048, 1016).kernel == base.kernel);
+    CHECK(pick(2049, 2048, 1024).kernel == base.kernel);
+    CHECK(pick(2048, 2050, 1024).kernel == base.kernel);
+    CHECK(pick(2080, 2112, 1032).kernel == ComputeKernel::MatmulDirectF16NnWS8);
+  }
+}
+
+TEST_CASE("wide row-major f16 matmul dispatches on packed operands only") {
+  if (!compute_available() || !float16_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  if ((caps.device_name.find("G13S") == std::string::npos &&
+       caps.device_name.find("G14C") == std::string::npos) ||
+      !caps.cooperative_matrix_f16_8 || !caps.cooperative_matrix_f32_8 ||
+      caps.subgroup_size != 32 || omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT")) {
+    return;
+  }
+  using omarchy::ComputeKernel;
+  Stream stream = gpu_stream();
+  constexpr int m = 2080, n = 2112, k = 1032;
+  auto packed = [&](int rows, int columns) {
+    std::vector<float> ones(static_cast<size_t>(rows) * columns, 1.0f);
+    return astype(array(ones.begin(), Shape{rows, columns}, float32), float16, stream);
+  };
+  array b = packed(k, n);
+  auto check = [&](const array& a, ComputeKernel expected) {
+    array result = matmul(a, b, stream);
+    result.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    CHECK_EQ(omarchy::trace::counters().last_dispatched_kernel.load(),
+             static_cast<int64_t>(expected));
+    auto corner = slice(result, {m - 1, n - 1}, {m, n}, stream);
+    CHECK_EQ(readback_f32(stream, corner).at(0), static_cast<float>(k));
+  };
+  check(packed(m, k), ComputeKernel::MatmulDirectF16NnWS8);
+  array padded = packed(m, k + 8);
+  check(slice(padded, {0, 8}, {m, k + 8}, stream), ComputeKernel::MatmulDirectF16Nn);
 }
 
 TEST_CASE("direct matmul route: the shipped rows apply only on the measured chips") {
@@ -716,7 +771,7 @@ TEST_CASE("direct matmul route: the shipped rows apply only on the measured chip
   const omarchy::DirectMatmulRoute shipped{ComputeKernel::Count, 0u};
   auto kernel = [&](std::string_view device, Dtype dtype, bool a_t, bool b_t) {
     return omarchy::select_direct_matmul_route(
-        omarchy::kDirectMatmulRows, device, dtype, a_t, b_t, 4096u, 4096u,
+        omarchy::kDirectMatmulRows, device, dtype, a_t, b_t, 4096u, 4096u, 4096u,
         shipped).kernel;
   };
   for (std::string_view chip : {"Apple M1 (G13G B1)", "Apple M1 Max (G13C C0)"}) {
@@ -737,8 +792,7 @@ TEST_CASE("direct matmul route: the shipped rows apply only on the measured chip
         ComputeKernel::MatmulDirectF32TnWS8);
   CHECK(kernel("Apple M1 Max (G13C C0)", float32, false, false) == shipped.kernel);
   CHECK(kernel("Apple M1 Max (G13C C0)", float32, true, false) == shipped.kernel);
-  // M2 Max (device name per receipts/2026-10-04-hwprobe-device-info): three
-  // rows (MatmulGap H20); every other cell keeps the shipped route.
+  // M2 Max uses tuned bf16 transposed and f16 NN/NT routes.
   constexpr std::string_view g14c = "Apple M2 Max (G14C B1)";
   CHECK(kernel(g14c, bfloat16, true, false) ==
         ComputeKernel::MatmulDirectBF16TnWS8);
@@ -750,7 +804,7 @@ TEST_CASE("direct matmul route: the shipped rows apply only on the measured chip
     for (bool a_t : {false, true}) {
       for (bool b_t : {false, true}) {
         bool row = (dtype == bfloat16 && a_t != b_t) ||
-            (dtype == float16 && !a_t && b_t);
+            (dtype == float16 && !a_t);
         if (!row) {
           CHECK(kernel(g14c, dtype, a_t, b_t) == shipped.kernel);
         }
@@ -771,6 +825,8 @@ TEST_CASE("direct matmul route: every row starts at its measured m floor") {
     ComputeKernel kernel;
   };
   const Floor floors[] = {
+      {"Apple M1 Pro (G13S B1)", float16, false, false, 2048u, ComputeKernel::MatmulDirectF16NnWS8},
+      {"Apple M2 Max (G14C B1)", float16, false, false, 2048u, ComputeKernel::MatmulDirectF16NnWS8},
       {"Apple M1 (G13G B1)", float16, false, true, 512u, ComputeKernel::MatmulDirectF16NtK4S8},
       {"Apple M1 (G13G B1)", float16, true, false, 1024u, ComputeKernel::MatmulDirectF16TnWS8},
       {"Apple M1 (G13G B1)", bfloat16, true, false, 512u, ComputeKernel::MatmulDirectBF16TnWS8},
@@ -791,7 +847,7 @@ TEST_CASE("direct matmul route: every row starts at its measured m floor") {
     CAPTURE(f.m);
     auto route = [&](uint32_t m, uint32_t n) {
       return omarchy::select_direct_matmul_route(
-          omarchy::kDirectMatmulRows, f.device, f.dtype, f.a_t, f.b_t, m, n,
+          omarchy::kDirectMatmulRows, f.device, f.dtype, f.a_t, f.b_t, m, n, 4096u,
           shipped).kernel;
     };
     CHECK(route(f.m, 4096u) == f.kernel);

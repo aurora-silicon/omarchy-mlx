@@ -34,3 +34,30 @@ The initial end-to-end experiment measured the wide kernel before the final view
 | M2 Max | 6.886 | 7.288 | 7.284 | 6.887 |
 
 All values are TFLOPS. The two builds produced byte-identical output for six seeded cases on each GPU. [M1 Pro job](https://lab.omarchy-mac.org/jobs/j1209-090430-dc85) · [M2 Max job](https://lab.omarchy-mac.org/jobs/j1209-090432-ed3f)
+
+## Final dispatch and correctness checks
+
+| GPU | Baseline 1 | Candidate 1 | Candidate 2 | Baseline 2 | Mean change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| M1 Pro | 2.910 | 3.611 | 3.610 | 2.908 | +24.1% |
+| M2 Max | 6.884 | 7.276 | 7.277 | 6.886 | +5.7% |
+
+Values are bench-3 TFLOPS. The baseline shared library SHA-256 was `b9beb02d6435d9b2a2de486c2f35a7cf778efd404ea1607cd7a68ef3c30e8358`. The candidate was `d6a9f47b46743a3283e9834d3beddce78bc66a4801037e9f909dfb2bc6c3501c`. Both used the same CPython binding.
+
+[m1-pro hardware job](https://lab.omarchy-mac.org/jobs/j1209-091336-b44d)
+
+```text
+[rtmod] DISPATCH kernel=528 count=16777216 gx=64 gy=64 gz=1
+[doctest] assertions: 127 | 127 passed | 0 failed |
+[rtmod] DISPATCH kernel=677 count=16777216 gx=32 gy=64 gz=1
+```
+
+[m2-max hardware job](https://lab.omarchy-mac.org/jobs/j1209-091340-cc3a)
+
+```text
+[rtmod] DISPATCH kernel=528 count=16777216 gx=64 gy=64 gz=1
+[doctest] assertions: 127 | 127 passed | 0 failed |
+[rtmod] DISPATCH kernel=677 count=16777216 gx=32 gy=64 gz=1
+```
+
+The final builds produced byte-identical FP16 buffers for all eight seeded inputs on each GPU. Six dot products per input, including the terminal output tile, also agreed with independent FP64 accumulation within 0.1% relative or 0.01 absolute tolerance. The operator test checked dispatch and the final element of both the packed and padded cases.

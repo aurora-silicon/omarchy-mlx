@@ -87,8 +87,9 @@ const uint TILE = 64u;
 layout(local_size_x = 128) in;
 
 #ifdef PACKED_FRAGMENTS
-// The packing pass stores two adjacent 8x8 fragments as one vector per lane.
-#define INPUT_TYPE f16vec4
+// Each 32-bit word holds both FP16 components of one 8x8 fragment.
+// Read four adjacent fragments per lane with each 128-bit load.
+#define INPUT_TYPE uvec4
 #else
 #define INPUT_TYPE ELEM
 #endif
@@ -226,29 +227,31 @@ void main() {
 #ifdef PACKED_FRAGMENTS
   uint k_tiles = params.matrix_k / MAT;
   uint lane = gl_SubgroupInvocationID;
-  uint packed_a = ((row_base / (SG * MAT)) * k_tiles * 32u + lane) * (SG / 2u);
-  uint packed_b = ((col_base / (SG_N * MAT)) * k_tiles * 32u + lane) * (SG_N / 2u);
+  uint packed_a = ((row_base / (SG * MAT)) * k_tiles * 32u + lane) * (SG / 4u);
+  uint packed_b = ((col_base / (SG_N * MAT)) * k_tiles * 32u + lane) * (SG_N / 4u);
 #endif
   for (; k < params.matrix_k; k += MAT) {
     coopmat<ELEM, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> mat_a[SG];
     coopmat<ELEM, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> mat_b[SG_N];
 #ifdef PACKED_FRAGMENTS
-    for (uint q = 0u; q < SG / 2u; ++q) {
-      f16vec4 v = input_a.values[packed_a + q];
-      mat_a[2u * q][0] = v.x;
-      mat_a[2u * q][1] = v.y;
-      mat_a[2u * q + 1u][0] = v.z;
-      mat_a[2u * q + 1u][1] = v.w;
+    for (uint q = 0u; q < SG / 4u; ++q) {
+      uvec4 pairs = input_a.values[packed_a + q];
+      for (uint i = 0u; i < 4u; ++i) {
+        f16vec2 v = unpackFloat2x16(pairs[i]);
+        mat_a[4u * q + i][0] = v.x;
+        mat_a[4u * q + i][1] = v.y;
+      }
     }
-    for (uint q = 0u; q < SG_N / 2u; ++q) {
-      f16vec4 v = input_b.values[packed_b + q];
-      mat_b[2u * q][0] = v.x;
-      mat_b[2u * q][1] = v.y;
-      mat_b[2u * q + 1u][0] = v.z;
-      mat_b[2u * q + 1u][1] = v.w;
+    for (uint q = 0u; q < SG_N / 4u; ++q) {
+      uvec4 pairs = input_b.values[packed_b + q];
+      for (uint i = 0u; i < 4u; ++i) {
+        f16vec2 v = unpackFloat2x16(pairs[i]);
+        mat_b[4u * q + i][0] = v.x;
+        mat_b[4u * q + i][1] = v.y;
+      }
     }
-    packed_a += 32u * (SG / 2u);
-    packed_b += 32u * (SG_N / 2u);
+    packed_a += 32u * (SG / 4u);
+    packed_b += 32u * (SG_N / 4u);
 #else
     for (uint i = 0u; i < SG; ++i) {
 #if A_T

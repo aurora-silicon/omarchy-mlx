@@ -1,0 +1,53 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// A subgroup packs one operand panel at one 8-element reduction step.
+// Load with the same cooperative matrix type the multiply will reconstruct:
+// the per-lane component order is supplied by Honeykrisp for each operand.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) readonly buffer InputA { float16_t values[]; } a;
+layout(set = 0, binding = 1, std430) readonly buffer InputB { float16_t values[]; } b;
+layout(set = 0, binding = 2, std430) writeonly buffer PackedA { f16vec4 values[]; } packed_a;
+layout(set = 0, binding = 3, std430) writeonly buffer PackedB { f16vec4 values[]; } packed_b;
+
+layout(push_constant) uniform Params {
+  layout(offset = 44) uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+} params;
+
+void main() {
+  uint panel = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+  uint k_tiles = params.matrix_k / 8u;
+  uint a_panels = (params.matrix_m / 32u) * k_tiles;
+  uint lane = gl_SubgroupInvocationID;
+  if (panel < a_panels) {
+    uint row = (panel / k_tiles) * 32u;
+    uint k = (panel % k_tiles) * 8u;
+    for (uint q = 0u; q < 2u; ++q) {
+      coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> lo, hi;
+      uint offset = (row + q * 16u) * params.matrix_k + k;
+      coopMatLoad(lo, a.values, offset, params.matrix_k, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(hi, a.values, offset + 8u * params.matrix_k, params.matrix_k, gl_CooperativeMatrixLayoutRowMajor);
+      packed_a.values[(panel * 32u + lane) * 2u + q] = f16vec4(lo[0], lo[1], hi[0], hi[1]);
+    }
+  } else {
+    panel -= a_panels;
+    if (panel >= (params.matrix_n / 64u) * k_tiles) {
+      return;
+    }
+    uint col = (panel / k_tiles) * 64u;
+    uint k = (panel % k_tiles) * 8u;
+    for (uint q = 0u; q < 4u; ++q) {
+      coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> lo, hi;
+      uint offset = k * params.matrix_n + col + q * 16u;
+      coopMatLoad(lo, b.values, offset, params.matrix_n, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(hi, b.values, offset + 8u, params.matrix_n, gl_CooperativeMatrixLayoutRowMajor);
+      packed_b.values[(panel * 32u + lane) * 4u + q] = f16vec4(lo[0], lo[1], hi[0], hi[1]);
+    }
+  }
+}

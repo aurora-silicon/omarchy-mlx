@@ -134,6 +134,21 @@ VulkanAllocator::VulkanAllocator()
 }
 
 Buffer VulkanAllocator::malloc(size_t size) {
+  return allocate(size, false);
+}
+
+Buffer VulkanAllocator::try_malloc(size_t size) {
+  return allocate(size, true);
+}
+
+Buffer VulkanAllocator::allocate(size_t size, bool optional) {
+  auto failure = [optional](VkResult result, const std::string& message) {
+    if (optional && (result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+                     result == VK_ERROR_OUT_OF_HOST_MEMORY)) {
+      return Buffer{nullptr};
+    }
+    throw std::runtime_error(message);
+  };
   // The table is empty until the first device exists. A core flow can reach
   // malloc before anything else touches the device, so initialize here; the
   // table field would otherwise be read before the lazy init fills it.
@@ -194,7 +209,12 @@ Buffer VulkanAllocator::malloc(size_t size) {
   bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
       VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-  VKX_CHECK(dt.CreateBuffer(device().handle(), &bci, nullptr, &buf->buffer));
+  VkResult created = dt.CreateBuffer(device().handle(), &bci, nullptr, &buf->buffer);
+  if (created != VK_SUCCESS) {
+    delete buf;
+    return failure(created, std::string("[omarchy] vkCreateBuffer failed: ") +
+        vk::result_string(created));
+  }
 
   VkMemoryRequirements reqs{};
   dt.GetBufferMemoryRequirements(device().handle(), buf->buffer, &reqs);
@@ -231,8 +251,10 @@ Buffer VulkanAllocator::malloc(size_t size) {
     alloc_result =
         dt.AllocateMemory(device().handle(), &mai, nullptr, &buf->memory);
   }
-  if (alloc_result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
-      alloc_result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+  // An optional workspace can use the direct kernel immediately. Reserve the
+  // global completion wait and cache eviction for required allocations.
+  if (!optional && (alloc_result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+                    alloc_result == VK_ERROR_OUT_OF_HOST_MEMORY)) {
     // Freed buffers of submitted batches wait in the quarantine; they hold
     // heap bytes that neither active_memory_ nor the cache count. The
     // drain's release pass stops one generation short of the newest
@@ -263,15 +285,25 @@ Buffer VulkanAllocator::malloc(size_t size) {
   if (alloc_result != VK_SUCCESS) {
     dt.DestroyBuffer(device().handle(), buf->buffer, nullptr);
     delete buf;
-    throw std::runtime_error(
+    return failure(alloc_result,
         "[omarchy] vkAllocateMemory failed: " +
         std::string(vk::result_string(alloc_result)) +
-        " (request=" + std::to_string(size) + " bytes; cache released)");
+        " (request=" + std::to_string(size) + " bytes" +
+        (optional ? ")" : "; cache released)"));
   }
-  VKX_CHECK(
-      dt.BindBufferMemory(device().handle(), buf->buffer, buf->memory, 0));
-  VKX_CHECK(dt.MapMemory(
-      device().handle(), buf->memory, 0, VK_WHOLE_SIZE, 0, &buf->data));
+  const char* operation = "vkBindBufferMemory";
+  VkResult result = dt.BindBufferMemory(device().handle(), buf->buffer, buf->memory, 0);
+  if (result == VK_SUCCESS) {
+    operation = "vkMapMemory";
+    result = dt.MapMemory(device().handle(), buf->memory, 0, VK_WHOLE_SIZE, 0, &buf->data);
+  }
+  if (result != VK_SUCCESS) {
+    dt.DestroyBuffer(device().handle(), buf->buffer, nullptr);
+    dt.FreeMemory(device().handle(), buf->memory, nullptr);
+    delete buf;
+    return failure(result, std::string("[omarchy] ") + operation +
+        " failed: " + vk::result_string(result));
+  }
 
   lk.lock();
   live_by_handle_[buf->buffer] = buf;

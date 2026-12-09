@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "mlx/backend/gpu/device_info.h"
+#include "mlx/backend/omarchy/allocator.h"
 #include "mlx/backend/cpu/device_info.h"
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/backend/omarchy/compute.h"
@@ -747,23 +748,47 @@ TEST_CASE("wide row-major f16 matmul dispatches on packed operands only") {
   using omarchy::ComputeKernel;
   Stream stream = gpu_stream();
   constexpr int m = 2080, n = 2112, k = 1032;
-  auto packed = [&](int rows, int columns) {
-    std::vector<float> ones(static_cast<size_t>(rows) * columns, 1.0f);
-    return astype(array(ones.begin(), Shape{rows, columns}, float32), float16, stream);
+  auto element = [](int row, int col, int seed) {
+    uint32_t x = (uint32_t(row) * 2654435761u) ^ (uint32_t(col) * 2246822519u) ^
+        uint32_t(seed);
+    return static_cast<int>((x ^ (x >> 16)) % 3u) - 1;
   };
-  array b = packed(k, n);
-  auto check = [&](const array& a, ComputeKernel expected) {
+  auto matrix = [&](int rows, int cols, int seed) {
+    std::vector<float> data(size_t(rows) * cols);
+    for (int row = 0; row < rows; ++row) {
+      for (int col = 0; col < cols; ++col) {
+        data[size_t(row) * cols + col] = element(row, col, seed);
+      }
+    }
+    return astype(array(data.begin(), Shape{rows, cols}, float32), float16, stream);
+  };
+  array dense = matrix(m, k, 11), b = matrix(k, n, 37);
+  auto check = [&](const array& a, int col_offset, ComputeKernel expected) {
     array result = matmul(a, b, stream);
     result.eval();
     omarchy::get_command_encoder(stream).synchronize();
     CHECK_EQ(omarchy::trace::counters().last_dispatched_kernel.load(),
              static_cast<int64_t>(expected));
-    auto corner = slice(result, {m - 1, n - 1}, {m, n}, stream);
-    CHECK_EQ(readback_f32(stream, corner).at(0), static_cast<float>(k));
+    for (auto [row, col] : {std::pair{0, 0}, {7, 8}, {32, 63}, {511, 512}, {m - 1, n - 1}}) {
+      int reference = 0;
+      for (int h = 0; h < k; ++h) {
+        reference += element(row, h + col_offset, 11) * element(h, col, 37);
+      }
+      auto cell = slice(result, {row, col}, {row + 1, col + 1}, stream);
+      CHECK_EQ(readback_f32(stream, cell).at(0), static_cast<float>(reference));
+    }
   };
-  check(packed(m, k), ComputeKernel::MatmulDirectF16NnWS8);
-  array padded = packed(m, k + 8);
-  check(slice(padded, {0, 8}, {m, k + 8}, stream), ComputeKernel::MatmulDirectF16Nn);
+  auto& alloc = omarchy::allocator();
+  struct RestoreLimit {
+    size_t limit;
+    ~RestoreLimit() { omarchy::allocator().set_memory_limit(limit); }
+  } restore{alloc.set_memory_limit(std::numeric_limits<size_t>::max())};
+  check(dense, 0, caps.driver_id == omarchy::kMesaHoneykrispDriverId
+      ? ComputeKernel::MatmulFragmentF16Nn : ComputeKernel::MatmulDirectF16NnWS8);
+  array padded = matrix(m, k + 8, 11);
+  check(slice(padded, {0, 8}, {m, k + 8}, stream), 8, ComputeKernel::MatmulDirectF16Nn);
+  alloc.set_memory_limit(1u << 20);
+  check(dense, 0, ComputeKernel::MatmulDirectF16NnWS8);
 }
 
 TEST_CASE("direct matmul route: the shipped rows apply only on the measured chips") {

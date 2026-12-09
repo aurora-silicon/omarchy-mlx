@@ -85,6 +85,8 @@ inline size_t default_batch_limit(size_t memory_limit, size_t heap_bytes) {
 class VulkanAllocator : public allocator::Allocator {
  public:
   Buffer malloc(size_t size) override;
+  // Optional workspace. A Vulkan out-of-memory result returns a null buffer.
+  Buffer try_malloc(size_t size);
   void free(Buffer buffer) override;
   size_t size(Buffer buffer) const override;
 
@@ -208,6 +210,7 @@ class VulkanAllocator : public allocator::Allocator {
 
  private:
   VulkanAllocator();
+  Buffer allocate(size_t size, bool optional);
   friend VulkanAllocator& allocator();
 
   void destroy_buffer(VulkanBuffer* buf);

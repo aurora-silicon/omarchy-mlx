@@ -1006,6 +1006,50 @@ void dispatch_matmul(
         checked_u32(batch_count, name, out));
     return;
   }
+  if (kernel == omarchy::ComputeKernel::MatmulDirectF16NnWS8 &&
+      caps.driver_id == omarchy::kMesaHoneykrispDriverId &&
+      a->ndim() == 2 && b->ndim() == 2) {
+    // Limit the requested allocator bins to the largest tested pair (4096 cubed).
+    // The wide direct kernel also handles larger products without workspace.
+    constexpr size_t max_workspace = 64u << 20;
+    const size_t workspace = omarchy::round_size(a->nbytes()) +
+        omarchy::round_size(b->nbytes());
+    auto& alloc = omarchy::allocator();
+    const size_t limit = alloc.get_memory_limit();
+    if (workspace <= max_workspace && workspace <= limit &&
+        alloc.get_active_memory() <= limit - workspace) {
+      array packed_a(a->shape(), float16, nullptr, {});
+      array packed_b(b->shape(), float16, nullptr, {});
+      auto allocate_workspace = [&alloc](array& scratch) {
+        auto buffer = alloc.try_malloc(scratch.nbytes());
+        if (buffer.ptr() == nullptr) {
+          return false;
+        }
+        try {
+          scratch.set_data(buffer);
+        } catch (const std::bad_alloc&) {
+          // set_data allocates its shared owner before adopting the buffer.
+          alloc.free(buffer);
+          throw;
+        }
+        return true;
+      };
+      if (allocate_workspace(packed_a) && allocate_workspace(packed_b)) {
+        const uint32_t panels = (params.matrix_m / 32u + params.matrix_n / 64u) *
+            (params.matrix_k / 8u);
+        std::array<omarchy::ComputeBinding, 4> pack_bindings{
+            bindings[0], bindings[1], binding(packed_a), binding(packed_b)};
+        encoder.add_temporary(packed_a);
+        encoder.add_temporary(packed_b);
+        encoder.dispatch_compute(
+            omarchy::ComputeKernel::MatmulPackF16Nn, pack_bindings, params,
+            matrix_group_count(panels, 4u));
+        bindings[0] = pack_bindings[2];
+        bindings[1] = pack_bindings[3];
+        kernel = omarchy::ComputeKernel::MatmulFragmentF16Nn;
+      }
+    }
+  }
   encoder.dispatch_compute(
       kernel,
       bindings,

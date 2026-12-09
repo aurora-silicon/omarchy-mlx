@@ -1117,6 +1117,8 @@ enum class ComputeKernel : uint16_t {
   // -DHD=256): the Qwen3.5 and Qwen3.8 full-attention layers. Appended to keep profile kernel ids stable.
   SdpaDecodeSplitP1VR4BF16Hd256,
   MatmulDirectF16NnWS8,
+  MatmulPackF16Nn,
+  MatmulFragmentF16Nn,
   Count,
 };
 

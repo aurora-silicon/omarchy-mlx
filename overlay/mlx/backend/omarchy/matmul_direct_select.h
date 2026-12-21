@@ -36,6 +36,10 @@ struct DirectMatmulRow {
   uint32_t min_m;
   uint32_t min_n;
   DirectMatmulRoute route;
+  uint32_t min_k = 0;
+  uint32_t m_multiple = 1;
+  uint32_t n_multiple = 1;
+  bool requires_dense_matrix = false;
 };
 
 // Measured winners: receipts/2026-10-07-direct-gemm-variants (MatmulGap H8,
@@ -43,7 +47,13 @@ struct DirectMatmulRow {
 // f32), receipts/2026-10-08-direct-gemm-floors (M2 Max rows, lower m floors)
 // and receipts/2026-10-08-g13g-f32-matmul-row-removal (the G13G f32 a @ b row
 // removed). A bf16 a @ b.T takes the direct route only through a row here.
-inline constexpr std::array<DirectMatmulRow, 14> kDirectMatmulRows{{
+inline constexpr std::array<DirectMatmulRow, 16> kDirectMatmulRows{{
+    // A wide NN subgroup stores 32 rows by 64 columns. Only select it
+    // when adjacent subgroups write disjoint output tiles.
+    {"G13S", float16, false, false, 2048u, 2048u,
+     {ComputeKernel::MatmulDirectF16NnWS8, 128u}, 1024u, 32u, 64u, true},
+    {"G14C", float16, false, false, 2048u, 2048u,
+     {ComputeKernel::MatmulDirectF16NnWS8, 128u}, 1024u, 32u, 64u, true},
     {"G13C", float16, false, true, 512u, 4096u,
      {ComputeKernel::MatmulDirectF16NtK4S8, 64u}},
     {"G13C", float16, true, false, 4096u, 4096u,
@@ -84,12 +94,16 @@ inline DirectMatmulRoute select_direct_matmul_route(
     bool b_transposed,
     uint32_t m,
     uint32_t n,
-    DirectMatmulRoute shipped) {
+    uint32_t k,
+    DirectMatmulRoute shipped,
+    bool dense_matrix = true) {
   for (const auto& row : rows) {
     if (device_name.find(row.chip) != std::string_view::npos &&
         row.dtype == dtype && row.a_transposed == a_transposed &&
         row.b_transposed == b_transposed && m >= row.min_m &&
-        n >= row.min_n && n >= row.route.tile_n / 2u) {
+        n >= row.min_n && k >= row.min_k && m % row.m_multiple == 0 &&
+        n % row.n_multiple == 0 && n >= row.route.tile_n / 2u &&
+        (!row.requires_dense_matrix || dense_matrix)) {
       return row.route;
     }
   }

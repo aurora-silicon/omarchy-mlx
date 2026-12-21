@@ -872,7 +872,7 @@ void dispatch_matmul(
   const bool direct_bf16_nt_row = direct_dtype != bfloat16 || !b_transposed ||
       omarchy::select_direct_matmul_route(
           omarchy::kDirectMatmulRows, caps.device_name, bfloat16, a_transposed,
-          true, params.matrix_m, params.matrix_n,
+          true, params.matrix_m, params.matrix_n, params.matrix_k,
           {omarchy::ComputeKernel::Count, 0u})
               .kernel != omarchy::ComputeKernel::Count;
   const bool direct_shape = direct_dtype == float16
@@ -906,11 +906,14 @@ void dispatch_matmul(
          omarchy::ComputeKernel::MatmulDirectBF16Tt}};
     kernel = kDirect[direct_dtype == float16 ? 0 : direct_dtype == float32 ? 1 : 2]
                     [(a_transposed ? 2 : 0) + (b_transposed ? 1 : 0)];
+    const bool dense_matrix = out.ndim() == 2 && a_gap == params.matrix_k &&
+        b_gap == params.matrix_n &&
+        params.lhs_offset == 0 && params.rhs_offset == 0 && params.output_offset == 0;
     const omarchy::DirectMatmulRoute route =
         omarchy::select_direct_matmul_route(
             omarchy::kDirectMatmulRows, caps.device_name, direct_dtype,
             a_transposed, b_transposed, params.matrix_m, params.matrix_n,
-            {kernel, 64u});
+            params.matrix_k, {kernel, 64u}, dense_matrix);
     kernel = route.kernel;
     direct_tile_n = route.tile_n;
     const auto& hw = encoder.device().hardware_capabilities();
@@ -1002,6 +1005,50 @@ void dispatch_matmul(
         matrix_group_count(params.matrix_m, 32u),
         checked_u32(batch_count, name, out));
     return;
+  }
+  if (kernel == omarchy::ComputeKernel::MatmulDirectF16NnWS8 &&
+      caps.driver_id == omarchy::kMesaHoneykrispDriverId &&
+      a->ndim() == 2 && b->ndim() == 2) {
+    // Limit the requested allocator bins to the largest tested pair (4096 cubed).
+    // The wide direct kernel also handles larger products without workspace.
+    constexpr size_t max_workspace = 64u << 20;
+    const size_t workspace = omarchy::round_size(a->nbytes()) +
+        omarchy::round_size(b->nbytes());
+    auto& alloc = omarchy::allocator();
+    const size_t limit = alloc.get_memory_limit();
+    if (workspace <= max_workspace && workspace <= limit &&
+        alloc.get_active_memory() <= limit - workspace) {
+      array packed_a(a->shape(), float16, nullptr, {});
+      array packed_b(b->shape(), float16, nullptr, {});
+      auto allocate_workspace = [&alloc](array& scratch) {
+        auto buffer = alloc.try_malloc(scratch.nbytes());
+        if (buffer.ptr() == nullptr) {
+          return false;
+        }
+        try {
+          scratch.set_data(buffer);
+        } catch (const std::bad_alloc&) {
+          // set_data allocates its shared owner before adopting the buffer.
+          alloc.free(buffer);
+          throw;
+        }
+        return true;
+      };
+      if (allocate_workspace(packed_a) && allocate_workspace(packed_b)) {
+        const uint32_t panels = (params.matrix_m / 32u + params.matrix_n / 64u) *
+            (params.matrix_k / 8u);
+        std::array<omarchy::ComputeBinding, 4> pack_bindings{
+            bindings[0], bindings[1], binding(packed_a), binding(packed_b)};
+        encoder.add_temporary(packed_a);
+        encoder.add_temporary(packed_b);
+        encoder.dispatch_compute(
+            omarchy::ComputeKernel::MatmulPackF16Nn, pack_bindings, params,
+            matrix_group_count(panels, 4u));
+        bindings[0] = pack_bindings[2];
+        bindings[1] = pack_bindings[3];
+        kernel = omarchy::ComputeKernel::MatmulFragmentF16Nn;
+      }
+    }
   }
   encoder.dispatch_compute(
       kernel,

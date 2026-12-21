@@ -1340,6 +1340,26 @@ TEST_CASE("dispatch bindings stamp their owners against the open batch") {
   alloc.free(dst);
 }
 
+TEST_CASE("optional workspace returns a null buffer on Vulkan OOM") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  auto& alloc = omarchy::allocator();
+  alloc.clear_cache();
+  size_t before = alloc.get_active_memory();
+  auto first = alloc.try_malloc(2u << 20);
+  REQUIRE(first.ptr() != nullptr);
+  setenv("MLX_OMARCHY_TEST_OOM_REMAINING", "1", 1);
+  auto second = alloc.try_malloc(5u << 20);
+  CHECK(second.ptr() == nullptr);
+  CHECK(std::getenv("MLX_OMARCHY_TEST_OOM_REMAINING") == nullptr);
+  unsetenv("MLX_OMARCHY_TEST_OOM_REMAINING");
+  alloc.free(second);
+  alloc.free(first);
+  CHECK(alloc.get_active_memory() == before);
+}
+
 TEST_CASE("the OOM retry releases the newest quarantined generation") {
   if (!gpu::is_available()) {
     skip("no qualifying Vulkan device.");
